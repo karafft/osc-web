@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>STM32 Osiloskop</title>
+<style>
+:root {
+  --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink2: #c3c2b7;
+  --ch1: #3987e5; --ch2: #d95926; --ch3: #199e70; --ch4: #c98500;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex; flex-direction: column; gap: 8px; padding: 8px 12px;
+  background: var(--page); color: var(--ink); font: 14px system-ui, sans-serif;
+}
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+button, select, input[type=number] {
+  min-height: 40px; padding: 0 12px; border: 1px solid #45443f; border-radius: 6px;
+  background: var(--surface); color: var(--ink); font: inherit;
+}
+button { font-weight: 600; }
+button:disabled, select:disabled, input:disabled { opacity: .4; }
+button.on { background: var(--ink); color: var(--page); }
+input[type=number] { width: 90px; }
+label { display: inline-flex; gap: 6px; align-items: center; color: var(--ink2); min-height: 40px; }
+label.ch { padding: 0 8px; border-left: 4px solid; color: var(--ink); }
+input[type=checkbox] { width: 20px; height: 20px; }
+#status { color: var(--ink2); flex: 1; min-width: 160px; }
+#plot { flex: 1; min-height: 260px; background: var(--surface); border-radius: 6px; position: relative; overflow: hidden; }
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: pan-y; }
+</style>
+</head>
+<body>
+<div class="row">
+  <button id="connect">Bağlan</button>
+  <button id="run" disabled>Başlat</button>
+  <button id="freeze">Sabitle</button>
+  <button id="save">CSV</button>
+  <button id="demo">Demo</button>
+  <span id="status" role="status">Bağlı değil</span>
+</div>
+<div class="row">
+  <label class="ch" style="border-color:var(--ch1)"><input type="checkbox" class="chan" checked>CH1 (PA5)</label>
+  <label class="ch" style="border-color:var(--ch2)"><input type="checkbox" class="chan">CH2 (PA7)</label>
+  <label class="ch" style="border-color:var(--ch3)"><input type="checkbox" class="chan">CH3 (PB1)</label>
+  <label class="ch" style="border-color:var(--ch4)"><input type="checkbox" class="chan">CH4 (PC3)</label>
+</div>
+<div class="row">
+  <label>Bit <select id="res"><option>12<option>10<option>8<option>6</select></label>
+  <label>Cycle <select id="smp"><option>3<option selected>15<option>28<option>56<option>84<option>112<option>144<option>480</select></label>
+  <label>Örnek <input type="number" id="samples" min="100" max="40000" step="100" value="10000"></label>
+  <label><input type="checkbox" id="trig" checked>Tetikle</label>
+</div>
+<div id="plot"><canvas id="cv"></canvas></div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const VID = 0x0483, PID = 0x5740;
+const COLORS = ['#3987e5', '#d95926', '#199e70', '#c98500'];
+const PINS = ['PA5', 'PA7', 'PB1', 'PC3'];
+const ADC_MHZ = 36, MAX_TOTAL = 40000;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ---- bağlantı
+
+class Link {
+  constructor() { this.chunks = []; this.size = 0; this.wake = null; this.closed = false; }
+  push(u8) {
+    this.chunks.push(u8);
+    this.size += u8.length;
+    if (this.wake) this.wake();
+  }
+  clear() { this.chunks = []; this.size = 0; }
+  async read(n, timeout) {
+    const end = performance.now() + timeout;
+    while (this.size < n) {
+      if (this.closed) throw new Error('Bağlantı koptu');
+      const left = end - performance.now();
+      if (left <= 0) return null;
+      await new Promise(r => { this.wake = r; setTimeout(r, left); });
+      this.wake = null;
+    }
+    const out = new Uint8Array(n);
+    let pos = 0;
+    while (pos < n) {
+      const c = this.chunks[0], take = Math.min(c.length, n - pos);
+      out.set(c.subarray(0, take), pos);
+      pos += take;
+      if (take === c.length) this.chunks.shift(); else this.chunks[0] = c.subarray(take);
+    }
+    this.size -= n;
+    return out;
+  }
+  ended() { this.closed = true; if (this.wake) this.wake(); }
+  send(s) { return this.write(new TextEncoder().encode(s + '\n')); }
+}
+
+// Telefonda: doğrudan bulk endpoint
+class UsbLink extends Link {
+  async open() {
+    const d = this.dev = await navigator.usb.requestDevice({ filters: [{ vendorId: VID, productId: PID }] });
+    await d.open();
+    if (d.configuration === null) await d.selectConfiguration(1);
+    for (const itf of d.configuration.interfaces) {
+      await d.claimInterface(itf.interfaceNumber);
+      for (const ep of itf.alternates[0].endpoints) {
+        if (ep.type !== 'bulk') continue;
+        if (ep.direction === 'in') this.epIn = ep.endpointNumber; else this.epOut = ep.endpointNumber;
+      }
+    }
+    if (!this.epIn || !this.epOut) throw new Error('Bulk endpoint bulunamadı');
+    this.pump();
+  }
+  async pump() {
+    try {
+      while (!this.closed) {
+        const r = await this.dev.transferIn(this.epIn, 16384);
+        if (r.status === 'stall') await this.dev.clearHalt('in', this.epIn);
+        else if (r.data && r.data.byteLength) this.push(new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength));
+      }
+    } catch (e) { /* aygıt çıkarıldı */ }
+    this.ended();
+  }
+  write(u8) { return this.dev.transferOut(this.epOut, u8); }
+  async close() { this.ended(); try { await this.dev.close(); } catch (e) {} }
+}
+
+// Bilgisayarda Windows sürücüsü portu tuttuğu için Web Serial
+class SerialLink extends Link {
+  async open() {
+    this.port = await navigator.serial.requestPort({ filters: [{ usbVendorId: VID, usbProductId: PID }] });
+    await this.port.open({ baudRate: 115200, bufferSize: 65536 });
+    this.writer = this.port.writable.getWriter();
+    this.reader = this.port.readable.getReader();
+    this.pump();
+  }
+  async pump() {
+    try {
+      for (;;) {
+        const { value, done } = await this.reader.read();
+        if (done) break;
+        this.push(value);
+      }
+    } catch (e) { /* aygıt çıkarıldı */ }
+    this.ended();
+  }
+  write(u8) { return this.writer.write(u8); }
+  async close() {
+    try { await this.reader.cancel(); this.reader.releaseLock(); this.writer.releaseLock(); await this.port.close(); } catch (e) {}
+    this.ended();
+  }
+}
+
+// Kart olmadan deneme
+class DemoLink extends Link {
+  async open() { this.cfg = { ch: 1, n: 2500, max: 4095 }; }
+  async write(u8) {
+    const p = new TextDecoder().decode(u8).trim().split(',');
+    if (p[0] === 'CFG') this.cfg = { ch: +p[1], n: +p[4], max: (1 << +p[2]) - 1 };
+    if (p[0] !== 'TRIG') return;
+    const { ch, n, max } = this.cfg, out = new Uint16Array(ch * n), ph = Math.random() * 6.28;
+    for (let i = 0; i < n; i++) for (let c = 0; c < ch; c++) {
+      const s = Math.sin(i * 0.0126 * (c + 1) + ph);
+      const v = c % 2 ? (s > 0 ? 0.9 : 0.1) : 0.5 + 0.4 * s;
+      out[i * ch + c] = Math.max(0, Math.min(max, Math.round(max * v + (Math.random() - 0.5) * max * 0.01)));
+    }
+    setTimeout(() => this.push(new Uint8Array(out.buffer)), 60);
+  }
+  async close() { this.ended(); }
+}
+
+// ---- ölçüm
+
+let link = null, running = false, frozen = false, frame = null, shown = null, cursor = null;
+
+function status(t) { $('status').textContent = t; }
+
+function settings() {
+  const chans = [...document.querySelectorAll('.chan')].map((c, i) => c.checked ? i : -1).filter(i => i >= 0);
+  if (!chans.length) throw new Error('En az 1 kanal seç');
+  const n = Math.round(+$('samples').value);
+  if (!(n >= 100)) throw new Error('Örnek sayısı en az 100 olmalı');
+  if (n * chans.length > MAX_TOTAL) throw new Error('Kanal x örnek en fazla 40000');
+  const res = +$('res').value, smp = +$('smp').value;
+  // TIM3 1 MHz; dönüşüm bitmeden gelen tetikler atlanıyor
+  const dt = Math.ceil(chans.length * (smp + res) / ADC_MHZ);
+  return { chans, n, res, smp, dt, mask: chans.reduce((m, i) => m | (1 << i), 0) };
+}
+
+async function connect(L) {
+  if (link) { const l = link; link = null; await l.close(); }
+  const l = new L();
+  try {
+    await l.open();
+  } catch (e) {
+    if (l.dev) await l.close();
+    status(e.name === 'NotFoundError' ? 'Aygıt seçilmedi' : 'Bağlanamadı: ' + e.message);
+    ui();
+    return;
+  }
+  link = l;
+  status(L === DemoLink ? 'Demo (kart yok, yapay sinyal)' : 'Bağlandı');
+  ui();
+}
+
+async function run() {
+  let s;
+  try { s = settings(); } catch (e) { status(e.message); return; }
+  const l = link, bytes = s.n * s.chans.length * 2;
+  const name = l instanceof DemoLink ? 'Demo (yapay sinyal)' : 'Okunuyor';
+  running = true;
+  ui();
+  let count = 0;
+  const t0 = performance.now();
+  try {
+    await l.send(`CFG,${s.chans.length},${s.res},${s.smp},${s.n},${s.mask}`);
+    await sleep(150);
+    while (running) {
+      l.clear();
+      await l.send('TRIG');
+      // Durdur'a basılsa da başlayan kare sonuna kadar okunur
+      const raw = await l.read(bytes, 3000);
+      if (!raw) { status('Karttan veri gelmedi'); continue; }
+      count++;
+      if (!frozen) {
+        frame = { s, data: new Uint16Array(raw.buffer) };
+        requestAnimationFrame(draw);
+      }
+      status(`${name}: ${(count / ((performance.now() - t0) / 1000)).toFixed(1)} kare/sn`);
+    }
+    status('Durduruldu');
+  } catch (e) {
+    status('Hata: ' + e.message);
+    link = null;
+    await l.close();
+  }
+  running = false;
+  ui();
+}
+
+function ui() {
+  $('run').disabled = !link;
+  $('run').textContent = running ? 'Durdur' : 'Başlat';
+  $('run').classList.toggle('on', running);
+  $('connect').disabled = $('demo').disabled = running;
+  for (const el of document.querySelectorAll('.chan, #res, #smp, #samples')) el.disabled = running;
+}
+
+// ---- çizim
+
+function analyze(d, off, step, n) {
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const v = d[off + i * step];
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  return { lo, hi };
+}
+
+function risingEdges(d, off, step, n, lo, hi, full) {
+  const edges = [], span = hi - lo;
+  if (span <= full * 0.025) return edges;
+  const up = lo + span * 0.6, dn = lo + span * 0.4;
+  let armed = false;
+  for (let i = 0; i < n; i++) {
+    const v = d[off + i * step];
+    if (v < dn) armed = true;
+    else if (armed && v >= up) { edges.push(i); armed = false; }
+  }
+  return edges;
+}
+
+function fmtTime(us) { return us >= 1000 ? +(us / 1000).toFixed(2) + ' ms' : +us.toFixed(1) + ' µs'; }
+function fmtFreq(f) { return f >= 1000 ? (f / 1000).toFixed(2) + ' kHz' : f.toFixed(0) + ' Hz'; }
+
+function draw() {
+  const cv = $('cv'), box = cv.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  const W = box.width, H = box.height;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(H * dpr);
+  }
+  const g = cv.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  g.font = '12px system-ui, sans-serif';
+  if (!frame) {
+    g.fillStyle = '#c3c2b7';
+    g.textAlign = 'center';
+    g.fillText('Bağlan, sonra Başlat', W / 2, H / 2);
+    return;
+  }
+
+  const { s, data } = frame, step = s.chans.length, full = (1 << s.res) - 1;
+  const info = s.chans.map((c, k) => {
+    const r = analyze(data, k, step, s.n);
+    r.edges = risingEdges(data, k, step, s.n, r.lo, r.hi, full);
+    return r;
+  });
+  let a = 0, b = s.n;
+  const e = info[0].edges;
+  if ($('trig').checked && e.length >= 2) {
+    let k = Math.min(2, e.length - 1);
+    while (k < e.length - 1 && e[k] - e[0] < 200) k++;
+    a = e[0];
+    b = e[k] + 1;
+  }
+  const L = 44, R = 12, B = 22, HEAD = 22, GAP = 6;
+  const pw = W - L - R, lane = (H - B) / step;
+  const X = i => L + (i - a) / (b - 1 - a) * pw;
+  shown = { L, pw };
+
+  g.lineWidth = 1;
+  g.strokeStyle = '#2c2c2a';
+  g.fillStyle = '#c3c2b7';
+  for (let i = 0; i <= 4; i++) {
+    const x = L + pw * i / 4;
+    g.beginPath(); g.moveTo(x, HEAD); g.lineTo(x, H - B); g.stroke();
+    g.textAlign = i === 0 ? 'left' : i === 4 ? 'right' : 'center';
+    g.fillText(fmtTime((b - 1 - a) * s.dt * i / 4), x, H - 7);
+  }
+
+  s.chans.forEach((c, k) => {
+    const top = k * lane + HEAD, ph = lane - HEAD - GAP;
+    const Y = v => top + ph - v / full * ph;
+    g.strokeStyle = '#2c2c2a';
+    g.fillStyle = '#c3c2b7';
+    g.textAlign = 'right';
+    for (const f of ph > 90 ? [0, 0.5, 1] : [0, 1]) {
+      const y = Y(full * f);
+      g.beginPath(); g.moveTo(L, y); g.lineTo(L + pw, y); g.stroke();
+      g.fillText(Math.round(full * f), L - 6, y + 4);
+    }
+
+    const { lo, hi, edges } = info[k];
+    let t = `CH${c + 1} ${PINS[c]}`;
+    if (cursor !== null) {
+      const i = Math.round(a + cursor * (b - 1 - a));
+      t += `   ${data[i * step + k]} @ ${fmtTime((i - a) * s.dt)}`;
+    } else {
+      t += `   min ${lo}   max ${hi}`;
+      if (edges.length > 1) t += `   ${fmtFreq(1e6 * (edges.length - 1) / ((edges[edges.length - 1] - edges[0]) * s.dt))}`;
+    }
+    g.fillStyle = '#1a1a19';
+    g.fillRect(L, top - 18, 16 + g.measureText(t).width + 6, 16);
+    g.fillStyle = COLORS[c];
+    g.fillRect(L, top - 15, 10, 10);
+    g.fillStyle = '#f0efec';
+    g.textAlign = 'left';
+    g.fillText(t, L + 16, top - 6);
+
+    g.strokeStyle = COLORS[c];
+    g.lineWidth = 2;
+    g.lineJoin = 'round';
+    g.beginPath();
+    const per = (b - a) / pw;
+    if (per <= 2) {
+      for (let i = a; i < b; i++) g.lineTo(X(i), Y(data[i * step + k]));
+    } else {
+      for (let px = 0; px < Math.floor(pw); px++) {
+        let mn = Infinity, mx = -Infinity;
+        const i1 = Math.min(b, Math.ceil(a + (px + 1) * per));
+        for (let i = Math.floor(a + px * per); i < i1; i++) {
+          const v = data[i * step + k];
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
+        }
+        g.lineTo(L + px, Y(mn));
+        g.lineTo(L + px, Y(mx));
+      }
+    }
+    g.stroke();
+    g.lineWidth = 1;
+  });
+
+  if (cursor !== null) {
+    const x = L + cursor * pw;
+    g.strokeStyle = '#c3c2b7';
+    g.beginPath(); g.moveTo(x, HEAD); g.lineTo(x, H - B); g.stroke();
+  }
+}
+
+function saveCsv() {
+  if (!frame) { status('Kaydedilecek veri yok'); return; }
+  const { s, data } = frame, step = s.chans.length;
+  const rows = ['t_us,' + s.chans.map(c => 'ch' + (c + 1)).join(',')];
+  for (let i = 0; i < s.n; i++) rows.push(i * s.dt + ',' + data.subarray(i * step, (i + 1) * step).join(','));
+  const url = URL.createObjectURL(new Blob([rows.join('\n') + '\n'], { type: 'text/csv' }));
+  const el = document.createElement('a');
+  el.href = url;
+  el.download = 'osc_' + new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '_') + '.csv';
+  el.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ---- olaylar
+
+const isPhone = /Android/i.test(navigator.userAgent);
+$('connect').onclick = () => {
+  if (isPhone && navigator.usb) connect(UsbLink);
+  else if (navigator.serial) connect(SerialLink);
+  else if (navigator.usb) connect(UsbLink);
+  else status('Bu tarayıcı USB desteklemiyor, sayfayı https ile Chrome\'da aç');
+};
+$('demo').onclick = () => connect(DemoLink);
+$('run').onclick = () => { if (running) running = false; else run(); };
+$('freeze').onclick = () => { frozen = !frozen; $('freeze').classList.toggle('on', frozen); };
+$('save').onclick = saveCsv;
+$('trig').onchange = draw;
+const cv = $('cv');
+const move = ev => {
+  if (!shown) return;
+  cursor = Math.max(0, Math.min(1, (ev.offsetX - shown.L) / shown.pw));
+  draw();
+};
+cv.onpointermove = move;
+cv.onpointerdown = move;
+cv.onpointerleave = cv.onpointercancel = () => { cursor = null; draw(); };
+new ResizeObserver(draw).observe($('plot'));
+</script>
+</body>
+</html>
