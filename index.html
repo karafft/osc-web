@@ -58,7 +58,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
-const VID = 0x0483, PID = 0x5740;
+const VID = 0x0483, PID = 0xF429;
 const COLORS = ['#3987e5', '#d95926', '#199e70', '#c98500'];
 const PINS = ['PA5', 'PA7', 'PB1', 'PC3'];
 const ADC_MHZ = 36, MAX_TOTAL = 40000;
@@ -98,7 +98,6 @@ class Link {
   send(s) { return this.write(new TextEncoder().encode(s + '\n')); }
 }
 
-// Telefonda: doğrudan bulk endpoint
 class UsbLink extends Link {
   async open() {
     const d = this.dev = await navigator.usb.requestDevice({ filters: [{ vendorId: VID, productId: PID }] });
@@ -126,32 +125,6 @@ class UsbLink extends Link {
   }
   write(u8) { return this.dev.transferOut(this.epOut, u8); }
   async close() { this.ended(); try { await this.dev.close(); } catch (e) {} }
-}
-
-// Bilgisayarda Windows sürücüsü portu tuttuğu için Web Serial
-class SerialLink extends Link {
-  async open() {
-    this.port = await navigator.serial.requestPort({ filters: [{ usbVendorId: VID, usbProductId: PID }] });
-    await this.port.open({ baudRate: 115200, bufferSize: 65536 });
-    this.writer = this.port.writable.getWriter();
-    this.reader = this.port.readable.getReader();
-    this.pump();
-  }
-  async pump() {
-    try {
-      for (;;) {
-        const { value, done } = await this.reader.read();
-        if (done) break;
-        this.push(value);
-      }
-    } catch (e) { /* aygıt çıkarıldı */ }
-    this.ended();
-  }
-  write(u8) { return this.writer.write(u8); }
-  async close() {
-    try { await this.reader.cancel(); this.reader.releaseLock(); this.writer.releaseLock(); await this.port.close(); } catch (e) {}
-    this.ended();
-  }
 }
 
 // Kart olmadan deneme
@@ -399,11 +372,8 @@ function saveCsv() {
 
 // ---- olaylar
 
-const isPhone = /Android/i.test(navigator.userAgent);
 $('connect').onclick = () => {
-  if (isPhone && navigator.usb) connect(UsbLink);
-  else if (navigator.serial) connect(SerialLink);
-  else if (navigator.usb) connect(UsbLink);
+  if (navigator.usb) connect(UsbLink);
   else status('Bu tarayıcı USB desteklemiyor, sayfayı https ile Chrome\'da aç');
 };
 $('demo').onclick = () => connect(DemoLink);
